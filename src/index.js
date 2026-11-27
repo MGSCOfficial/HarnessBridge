@@ -4,7 +4,7 @@ import { registerAllTools } from './tools.js';
 
 const server = new McpServer({
   name: 'harnessbridge-mcp',
-  version: '1.0.0'
+  version: '1.1.0'
 });
 
 registerAllTools(server);

@@ -105,13 +105,14 @@ class JobManager extends EventEmitter {
       const lines = Array.from(this.jobs.values())
         .map((j) => {
           const hasLargePrompt = Boolean(j.promptText && j.promptText.length > 300);
-          if (CONFIG.payloadsDir && (j.result || j.thinking || hasLargePrompt)) {
+          if (CONFIG.payloadsDir && (j.result || j.thinking || j.diff || hasLargePrompt)) {
             const payloadPath = path.join(CONFIG.payloadsDir, `${j.jobId}.json`);
             if (!fs.existsSync(payloadPath)) {
               this._savePayload(j.jobId, {
                 promptText: j.promptText,
                 result: j.result,
                 thinking: j.thinking || '',
+                diff: j.diff || '',
                 savedAt: Date.now()
               });
             }
@@ -126,6 +127,7 @@ class JobManager extends EventEmitter {
             delete record.result;
           }
           delete record.thinking;
+          delete record.diff;
           return JSON.stringify(record);
         })
         .join('\n');
@@ -186,10 +188,8 @@ class JobManager extends EventEmitter {
     const effectiveDir = working_dir || (read_only ? createSandbox(jobId) : process.cwd());
     const effectivePermission = permission_mode || (read_only ? 'read-only' : CONFIG.defaultPermissionMode);
 
-    let promptText = task;
-    if (read_only) {
-      promptText = `[MODO SOLO LECTURA: NO MODIFIQUES NI CREES ARCHIVOS EN DISCO. DEVUELVE TU RESPUESTA EN TEXTO PLANO]\n\n${task}`;
-    }
+    // No inyectar prefijo redundante cuando dsh ya impone --permission-mode read-only nativo.
+    const promptText = task;
 
     const job = {
       jobId,
@@ -210,6 +210,8 @@ class JobManager extends EventEmitter {
       durationSeconds: 0,
       steps: 0,
       usage: null,
+      diffSummary: null,
+      diff: null,
       result: null,
       thinking: null,
       error: null
@@ -239,7 +241,7 @@ class JobManager extends EventEmitter {
     this.activeCancels.set(jobId, handle.cancel);
 
     handle.promise
-      .then((res) => {
+      .then(async (res) => {
         job.status = 'COMPLETED';
         job.sessionId = res.sessionId || job.sessionId;
         job.completedAt = Date.now();
@@ -248,10 +250,24 @@ class JobManager extends EventEmitter {
         job.usage = res.usage;
         job.result = res.text;
         job.thinking = res.thinking || null;
+
+        if (!job.sandboxDir && effectivePermission !== 'read-only' && working_dir) {
+          const gitInfo = await dshClient.getGitDiff(working_dir).catch(() => null);
+          if (gitInfo?.isGitRepo) {
+            job.diffSummary = {
+              status: gitInfo.status,
+              stat: gitInfo.stat,
+              truncated: gitInfo.truncated
+            };
+            job.diff = gitInfo.diff;
+          }
+        }
+
         this._savePayload(job.jobId, {
           promptText: job.promptText,
           result: job.result,
           thinking: job.thinking,
+          diff: job.diff || '',
           completedAt: job.completedAt
         });
         this.emit('task_completed', job);
@@ -296,6 +312,7 @@ class JobManager extends EventEmitter {
     const payload = this._loadPayload(jobId);
     const effectiveResult = job.result || payload?.result || job.resultPreview || null;
     const effectiveThinking = includeThinking ? (job.thinking || payload?.thinking || null) : undefined;
+    const effectiveDiff = job.diff || payload?.diff || null;
 
     const currentDuration = job.completedAt
       ? job.durationSeconds
@@ -313,10 +330,125 @@ class JobManager extends EventEmitter {
       durationSeconds: currentDuration,
       steps: job.steps || 0,
       usage: job.usage,
+      diffSummary: job.diffSummary || null,
+      ...(effectiveDiff ? { diff: effectiveDiff } : {}),
       response: effectiveResult,
       ...(includeThinking ? { thinking: effectiveThinking } : {}),
       error: job.error,
       dshError: job.dshError || null
+    };
+  }
+
+  getSessionMessages({ sessionId = null, taskId = null, includeThinking = false } = {}) {
+    let targetSid = sessionId;
+    if (!targetSid && taskId) {
+      targetSid = this.jobs.get(taskId)?.sessionId || null;
+    }
+
+    const matching = Array.from(this.jobs.values())
+      .filter((j) => (targetSid ? j.sessionId === targetSid : j.jobId === taskId))
+      .sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+
+    const turns = matching.map((j) => {
+      const payload = this._loadPayload(j.jobId);
+      return {
+        jobId: j.jobId,
+        status: j.status,
+        model: `${j.provider}/${j.model}`,
+        prompt: j.promptText || payload?.promptText || j.promptPreview || j.task,
+        response: j.result || payload?.result || j.resultPreview || null,
+        ...(includeThinking ? { thinking: j.thinking || payload?.thinking || null } : {}),
+        usage: j.usage,
+        error: j.error,
+        startedAt: j.startedAt ? new Date(j.startedAt).toISOString() : null
+      };
+    });
+
+    const dshMeta = targetSid ? dshClient.getSessionMeta(targetSid) : null;
+    return {
+      sessionId: targetSid,
+      dshMeta,
+      turnsCount: turns.length,
+      turns
+    };
+  }
+
+  getUsageStats({ days = 0, all = false } = {}) {
+    const now = Date.now();
+    let fromMs = 0;
+    let mode = 'all_time';
+    if (!all) {
+      const d = new Date(now);
+      d.setHours(0, 0, 0, 0);
+      if (days > 0) d.setDate(d.getDate() - days);
+      fromMs = d.getTime();
+      mode = days === 0 ? 'today' : `last_${days}_days`;
+    }
+
+    const totals = {
+      jobs: 0,
+      completed: 0,
+      failed: 0,
+      steps: 0,
+      tokens: {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: 0
+      }
+    };
+    const byModelMap = new Map();
+    const recentErrors = [];
+
+    for (const job of this.jobs.values()) {
+      if (!all && (job.startedAt || 0) < fromMs) continue;
+      totals.jobs += 1;
+      if (job.status === 'COMPLETED') totals.completed += 1;
+      if (job.status === 'FAILED') {
+        totals.failed += 1;
+        recentErrors.push({
+          jobId: job.jobId,
+          sessionId: job.sessionId,
+          model: `${job.provider}/${job.model}`,
+          error: job.error,
+          dshError: job.dshError || null,
+          at: job.completedAt ? new Date(job.completedAt).toISOString() : null
+        });
+      }
+      totals.steps += job.steps || 0;
+      if (job.usage) {
+        totals.tokens.inputTokens += job.usage.inputTokens || 0;
+        totals.tokens.outputTokens += job.usage.outputTokens || 0;
+        totals.tokens.cacheReadTokens += job.usage.cacheReadTokens || 0;
+        totals.tokens.cacheWriteTokens += job.usage.cacheWriteTokens || 0;
+        totals.tokens.totalTokens += job.usage.totalTokens || 0;
+
+        const key = `${job.provider}/${job.model}`;
+        const m = byModelMap.get(key) || {
+          model: key,
+          jobs: 0,
+          steps: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          totalTokens: 0
+        };
+        m.jobs += 1;
+        m.steps += job.steps || 0;
+        m.inputTokens += job.usage.inputTokens || 0;
+        m.outputTokens += job.usage.outputTokens || 0;
+        m.cacheReadTokens += job.usage.cacheReadTokens || 0;
+        m.totalTokens += job.usage.totalTokens || 0;
+        byModelMap.set(key, m);
+      }
+    }
+
+    return {
+      period: { mode, from: fromMs ? new Date(fromMs).toISOString() : null, to: new Date(now).toISOString() },
+      totals,
+      byModel: Array.from(byModelMap.values()),
+      recentErrors: recentErrors.slice(-5).reverse()
     };
   }
 

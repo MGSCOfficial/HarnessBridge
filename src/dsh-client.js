@@ -1,7 +1,10 @@
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CONFIG } from './config.js';
+
+const execFileAsync = promisify(execFile);
 
 function sanitizeYamlScalar(val) {
   return String(val).replace(/[\r\n"'`]/g, '').trim();
@@ -196,6 +199,67 @@ class DshClient {
         };
       }
     });
+  }
+
+  getSessionMeta(sessionId) {
+    if (!sessionId || !fs.existsSync(CONFIG.dshSessionsDir)) return null;
+    const filePath = path.join(CONFIG.dshSessionsDir, `${sessionId}.json`);
+    if (!fs.existsSync(filePath)) return null;
+    try {
+      const stat = fs.statSync(filePath);
+      const data = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const rec = data?.record || {};
+      const rows = rec.rows || {};
+      return {
+        sessionId,
+        title: rows.title?.val || null,
+        cwd: rows.workingDirectory?.val || rec.identity?.cwd || null,
+        model: rows.modelSelection?.val || null,
+        sandboxMode: rows.sandboxMode?.val || null,
+        tokenUsage: rows.tokenUsage?.val || null,
+        createdAt: rec.identity?.createdAt ? new Date(rec.identity.createdAt).toISOString() : null,
+        updatedAt: new Date(stat.mtimeMs).toISOString()
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getGitDiff(workingDir, maxBytes = 12000) {
+    if (!workingDir || !fs.existsSync(workingDir)) {
+      return { isGitRepo: false, status: [], stat: '', diff: '', truncated: false };
+    }
+    try {
+      await execFileAsync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: workingDir, timeout: 4000 });
+    } catch {
+      return { isGitRepo: false, status: [], stat: '', diff: '', truncated: false };
+    }
+
+    try {
+      const [statusRes, statRes, diffRes] = await Promise.all([
+        execFileAsync('git', ['status', '--short'], { cwd: workingDir, timeout: 5000 }).catch(() => ({ stdout: '' })),
+        execFileAsync('git', ['diff', '--stat'], { cwd: workingDir, timeout: 5000 }).catch(() => ({ stdout: '' })),
+        execFileAsync('git', ['diff'], { cwd: workingDir, timeout: 5000, maxBuffer: 1024 * 1024 }).catch(() => ({ stdout: '' }))
+      ]);
+
+      const status = statusRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trimEnd())
+        .filter(Boolean);
+      const rawDiff = diffRes.stdout || '';
+      const truncated = rawDiff.length > maxBytes;
+      const diff = truncated ? rawDiff.slice(0, maxBytes) + '\n... [diff truncado]' : rawDiff;
+
+      return {
+        isGitRepo: true,
+        status,
+        stat: (statRes.stdout || '').trim(),
+        diff,
+        truncated
+      };
+    } catch (err) {
+      return { isGitRepo: true, status: [], stat: '', diff: '', error: err.message, truncated: false };
+    }
   }
 
   /**

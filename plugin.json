@@ -1,7 +1,7 @@
 {
   "name": "harnessbridge",
   "displayName": "HarnessBridge MCP",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lightweight MCP Bridge connecting Google Antigravity with DeepSeek Harness (dsh headless), with NDJSON streaming, multi-turn session resume and isolated job persistence.",
   "author": {
     "name": "MGSCO",
