@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "harnessbridge": {
+      "command": "node",
+      "args": [
+        "<RUTA_ABSOLUTA>/HarnessBridge/src/index.js"
+      ]
+    }
+  }
+}
